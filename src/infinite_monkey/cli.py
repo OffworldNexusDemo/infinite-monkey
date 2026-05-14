@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import rich_click as click
 from rich.console import Console
@@ -45,6 +46,154 @@ def _detect_git_identity() -> str | None:
         return None
 
 
+# ── Well-known llm plugin metadata ──────────────────────────────────────
+# Maps a model-id prefix to (pip package, provider label, key alias, env var).
+_KNOWN_PLUGINS: dict[str, tuple[str, str, str, str]] = {
+    "openrouter/": ("llm-openrouter", "OpenRouter", "openrouter", "OPENROUTER_KEY"),
+    "gemini/":     ("llm-gemini",     "Google Gemini", "gemini",     "LLM_GEMINI_KEY"),
+    "gemini-":     ("llm-gemini",     "Google Gemini", "gemini",     "LLM_GEMINI_KEY"),
+    "claude-":     ("llm-claude-3",   "Anthropic", "claude",     "ANTHROPIC_API_KEY"),
+    "gpt-":        ("",               "OpenAI",  "openai",     "OPENAI_API_KEY"),
+    "o1-":         ("",               "OpenAI",  "openai",     "OPENAI_API_KEY"),
+    "o3-":         ("",               "OpenAI",  "openai",     "OPENAI_API_KEY"),
+    "o4-":         ("",               "OpenAI",  "openai",     "OPENAI_API_KEY"),
+}
+
+
+def _resolve_model(model_id: str) -> tuple[Any, str]:
+    """Validate and return ``(llm.Model, description)``, or exit with help.
+
+    The *description* is a short human-readable string such as
+    ``"Google Gemini  (key from LLM_GEMINI_KEY)"`` suitable for display in the
+    CLI banner.
+
+    Checks, in order:
+    1. Whether the required plugin is installed.
+    2. Whether the model name is recognised by the plugin.
+    3. Whether an API key is configured.
+    """
+    import os
+    import llm as llm_lib
+
+    # ── 1. Detect which plugin / provider the user is targeting ─────────
+    plugin_pkg: str = ""
+    provider_label: str = ""
+    key_alias: str = ""
+    key_env_var: str = ""
+    for prefix, (pkg, label, alias, env) in _KNOWN_PLUGINS.items():
+        if model_id.startswith(prefix):
+            plugin_pkg, provider_label, key_alias, key_env_var = pkg, label, alias, env
+            break
+
+    # ── 2. If a third-party plugin is needed, make sure it's installed ──
+    if plugin_pkg:
+        from importlib.metadata import PackageNotFoundError, distribution
+        try:
+            distribution(plugin_pkg)
+        except PackageNotFoundError:
+            console.print()
+            console.print(
+                Panel(
+                    f"[bold]Model [cyan]{model_id}[/cyan] requires the "
+                    f"[cyan]{plugin_pkg}[/cyan] plugin, but it is not installed.[/]\n\n"
+                    f"Install it with:\n\n"
+                    f"  [green]uv add {plugin_pkg}[/]      [dim]# or: pip install {plugin_pkg}[/]",
+                    title="[bold red]Missing LLM plugin[/]",
+                    border_style="red",
+                    padding=(1, 2),
+                )
+            )
+            sys.exit(1)
+
+    # ── 3. Try to resolve the model ─────────────────────────────────────
+    try:
+        model = llm_lib.get_model(model_id)
+    except llm_lib.UnknownModelError:
+        # Build a helpful hint depending on what we know.
+        lines = [
+            f"[bold]Model [cyan]{model_id}[/cyan] was not recognised by the "
+            f"[cyan]llm[/cyan] library.[/]\n",
+        ]
+        if key_env_var and not plugin_pkg:
+            # Built-in provider (OpenAI) – might just be a typo.
+            lines.append(
+                "Check the model name for typos.  "
+                "Run [green]llm models[/] to list available models."
+            )
+        elif plugin_pkg:
+            # Plugin is installed but the model ID is unknown – could be a
+            # missing API key (some plugins like llm-openrouter silently
+            # register nothing when the key is absent), or a typo.
+            lines.append(
+                f"The plugin [cyan]{plugin_pkg}[/cyan] is installed, but the "
+                f"model was not found.  This usually means:\n\n"
+                f"  1. The API key is not set — "
+                f"export [green]{key_env_var}[/] or run:\n\n"
+                f"       [green]llm keys set {key_alias}[/]\n\n"
+                f"  2. The model name has a typo — "
+                f"run [green]llm models[/] to list available models."
+            )
+        else:
+            lines.append(
+                "You may need to install an [cyan]llm[/] plugin for this "
+                "provider.\n\n"
+                "Run [green]llm models[/] to list currently available models, "
+                "or browse plugins at [link=https://llm.datasette.io/en/stable/plugins/directory.html]"
+                "llm.datasette.io[/link]."
+            )
+        console.print()
+        console.print(
+            Panel(
+                "\n".join(lines),
+                title="[bold red]Unknown model[/]",
+                border_style="red",
+                padding=(1, 2),
+            )
+        )
+        sys.exit(1)
+
+    # ── 4. Verify the API key is available ──────────────────────────────
+    needs_key = getattr(model, "needs_key", None)
+    env_var = getattr(model, "key_env_var", key_env_var)
+    key_source: str = ""
+    if needs_key:
+        # Check both the environment variable and llm's key store.
+        has_env = bool(os.environ.get(env_var))
+        has_stored = False
+        try:
+            stored = llm_lib.get_key("", needs_key, env_var)
+            has_stored = bool(stored)
+        except Exception:
+            pass
+        if not has_env and not has_stored:
+            console.print()
+            console.print(
+                Panel(
+                    f"[bold]Model [cyan]{model_id}[/cyan] needs an API key "
+                    f"([cyan]{needs_key}[/cyan]) that is not configured.[/]\n\n"
+                    f"Set it in one of two ways:\n\n"
+                    f"  [green]export {env_var}=...[/]       [dim]# environment variable[/]\n"
+                    f"  [green]llm keys set {needs_key}[/]       [dim]# stored in llm's keychain[/]",
+                    title="[bold red]Missing API key[/]",
+                    border_style="red",
+                    padding=(1, 2),
+                )
+            )
+            sys.exit(1)
+        key_source = env_var if has_env else "llm keys"
+
+    # ── 5. Build a human-readable description ───────────────────────────
+    if not provider_label:
+        # Try to derive something from the model object itself.
+        provider_label = getattr(model, "needs_key", "") or "llm"
+    parts = [provider_label]
+    if key_source:
+        parts.append(f"key from {key_source}")
+    description = "  /  ".join(parts)
+
+    return model, description
+
+
 @click.command()
 @click.option(
     "-i",
@@ -70,7 +219,7 @@ def _detect_git_identity() -> str | None:
 @click.option(
     "--model",
     "model_id",
-    default="openrouter/anthropic/claude-sonnet-4",
+    default="gemini-3-flash-preview",
     show_default=True,
     help="LLM model identifier (any model supported by the [cyan]llm[/] library).",
 )
@@ -131,8 +280,12 @@ def main(
             )
             sys.exit(1)
     console.print(f"  Author    [bold]{author}[/]")
+
+    # --- resolve model early so the banner shows provider info ---
+    model = None
     if not skip_analysis:
-        console.print(f"  Model     [dim]{model_id}[/]")
+        model, model_desc = _resolve_model(model_id)
+        console.print(f"  Model     [dim]{model_id}[/]  [dim]({model_desc})[/]")
 
     # --- resolve config dir ---
     cfg = Path(config_dir) if config_dir else DEFAULT_CONFIG_DIR
@@ -176,9 +329,7 @@ def main(
     repo_names_in_data = sorted({r["repo"] for r in all_records})
 
     if not skip_analysis:
-        import llm as llm_lib
-
-        model = llm_lib.get_model(model_id)
+        # model was already resolved during banner display above.
 
         cached_count = 0
         analyzed_count = 0
@@ -216,9 +367,9 @@ def main(
         console.print()
 
     # --- count ---
-    console.print("  Counting LoC …", end=" ")
-    yearly_data = count_loc(all_records, exclusions_dir)
-    console.print("[green]done[/]")
+    console.print("  Deduplicating and counting LoC …")
+    yearly_data = count_loc(all_records, exclusions_dir, console=console)
+    console.print("  [green]done[/]")
 
     # --- summary table ---
     years = sorted(yearly_data.keys())

@@ -50,6 +50,10 @@ BUILTIN_PATH_PATTERNS = [
     "Gemfile.lock",
     ".idea/",
     ".vscode/",
+    # Ansible vault / encrypted variable files
+    "/group_vars/",
+    "/host_vars/",
+    "playbook/projects/",
 ]
 
 BUILTIN_FILENAMES = {
@@ -150,6 +154,14 @@ Exclude:
 - Commits that are clearly initial imports (huge addition, many files, near-zero
   deletions — importing an existing codebase)
 - IDE configuration (.idea, .vscode)
+- Ansible vault files, encrypted blobs, and large variable files (group_vars,
+  host_vars, project-specific vars/with directories)
+- Terraform state files, plan outputs
+
+IMPORTANT: Prefer BROAD path patterns over narrow ones.  For example, prefer
+"playbook/group_vars/" over "playbook/group_vars/all/vars.yml".  Prefer
+"/generated/" over "/generated/courtier_flow_values.py".  The goal is to catch
+future additions too, not just existing files.
 
 Do NOT exclude:
 - Hand-written source code, tests, configuration files, templates, stylesheets

@@ -8,6 +8,7 @@ license = "MIT"
 dependencies = [
     "click>=8.1",
     "llm>=0.24",
+    "llm-gemini>=0.20",
     "llm-openrouter>=0.3",
     "rich>=15.0.0",
     "rich-click>=1.9.7",
